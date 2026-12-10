@@ -159,6 +159,12 @@ function App() {
     let unDock: (() => void) | undefined;
     let moveTimer: number | undefined;
     void (async () => {
+      // 先订阅，避免错过 restore 发出的 dock-changed
+      unDock = await listen<{ collapsed: boolean }>("dock-changed", (event) => {
+        if (cancelled) return;
+        setCollapsed(event.payload.collapsed);
+        setDockKnown(true);
+      });
       try {
         const dock = await invoke<{ collapsed: boolean }>("get_dock_state");
         if (!cancelled) {
@@ -166,7 +172,7 @@ function App() {
           setDockKnown(true);
         }
       } catch {
-        if (!cancelled) setDockKnown(true);
+        // 折叠态未知时不要 dockKnown=true，否则 applyBaseSize 会把 peek 撑成 140×36
       }
       const win = getCurrentWindow();
       const moved = await win.onMoved(() => {
@@ -176,9 +182,6 @@ function App() {
           userDragging.current = false;
           void invoke("dock_drag_end");
         }, 280);
-      });
-      unDock = await listen<{ collapsed: boolean }>("dock-changed", (event) => {
-        setCollapsed(event.payload.collapsed);
       });
       if (cancelled) {
         moved();
@@ -273,11 +276,6 @@ function App() {
     setTooltipVisible(false);
     applyBaseSize();
   }, [showHoverTooltip, applyBaseSize]);
-
-  useEffect(() => {
-    if (tooltipVisible) return;
-    applyBaseSize();
-  }, [tooltipVisible, applyBaseSize]);
 
   useEffect(() => {
     if (prevDisplay.current === null) {

@@ -279,27 +279,59 @@ fn persist_current_layout(app: &AppHandle) {
     save_window_layout(app, &win, &g);
 }
 
+fn monitor_from_list(
+    monitors: impl IntoIterator<Item = tauri::Monitor>,
+    x: i32,
+    y: i32,
+) -> Option<(PhysicalPosition<i32>, PhysicalSize<u32>, f64)> {
+    let mut fallback: Option<(PhysicalPosition<i32>, PhysicalSize<u32>, f64)> = None;
+    for monitor in monitors {
+        let origin = *monitor.position();
+        let size = *monitor.size();
+        let scale = monitor.scale_factor();
+        if fallback.is_none() {
+            fallback = Some((origin, size, scale));
+        }
+        let right = origin.x + size.width as i32;
+        let bottom = origin.y + size.height as i32;
+        if x >= origin.x && y >= origin.y && x < right && y < bottom {
+            return Some((origin, size, scale));
+        }
+    }
+    fallback
+}
+
 fn monitor_for_point(
+    app: &AppHandle,
     win: &tauri::WebviewWindow,
     x: i32,
     y: i32,
 ) -> Option<(PhysicalPosition<i32>, PhysicalSize<u32>, f64)> {
-    let monitors = win.available_monitors().ok()?;
-    for monitor in monitors {
-        let origin = *monitor.position();
-        let size = *monitor.size();
-        let right = origin.x + size.width as i32;
-        let bottom = origin.y + size.height as i32;
-        if x >= origin.x && y >= origin.y && x < right && y < bottom {
-            return Some((origin, size, monitor.scale_factor()));
+    // 隐藏窗口上 current_monitor 常为空；优先用显示器列表，避免折叠恢复走错分支
+    if let Ok(monitors) = win.available_monitors() {
+        if let Some(bounds) = monitor_from_list(monitors, x, y) {
+            return Some(bounds);
         }
     }
-    let monitor = win.primary_monitor().ok().flatten()?;
-    Some((
-        *monitor.position(),
-        *monitor.size(),
-        monitor.scale_factor(),
-    ))
+    if let Ok(monitors) = app.available_monitors() {
+        if let Some(bounds) = monitor_from_list(monitors, x, y) {
+            return Some(bounds);
+        }
+    }
+    if let Some(monitor) = win.primary_monitor().ok().flatten() {
+        return Some((
+            *monitor.position(),
+            *monitor.size(),
+            monitor.scale_factor(),
+        ));
+    }
+    app.primary_monitor().ok().flatten().map(|monitor| {
+        (
+            *monitor.position(),
+            *monitor.size(),
+            monitor.scale_factor(),
+        )
+    })
 }
 
 fn restore_window_layout(app: &AppHandle) {
@@ -310,23 +342,23 @@ fn restore_window_layout(app: &AppHandle) {
     let _ = win.set_skip_taskbar(true);
 
     if let Some(layout) = load_window_layout(app) {
-        let bounds = monitor_for_point(&win, layout.x, layout.y).or_else(|| monitor_bounds(&win));
-        if let Some((origin, msize, scale)) = bounds {
-            let dock = app.state::<AppDock>();
+        let dock = app.state::<AppDock>();
+        {
             let mut g = dock.0.lock().unwrap();
             g.collapsed = layout.collapsed;
             g.edge = layout.edge;
             g.applying = true;
-            let edge = g.edge;
-            let collapsed = g.collapsed;
-            drop(g);
+        }
 
-            let pos = PhysicalPosition::new(layout.x, layout.y);
-            if collapsed {
+        let bounds = monitor_for_point(app, &win, layout.x, layout.y)
+            .or_else(|| monitor_bounds(&win));
+        let pos = PhysicalPosition::new(layout.x, layout.y);
+        if let Some((origin, msize, scale)) = bounds {
+            if layout.collapsed {
                 let (light_w, light_h) = light_physical(scale);
                 apply_peek(
                     &win,
-                    edge,
+                    layout.edge,
                     pos,
                     PhysicalSize::new(light_w, light_h),
                     origin,
@@ -341,12 +373,26 @@ fn restore_window_layout(app: &AppHandle) {
                 let _ = win.set_size(LogicalSize::new(LIGHT_W, LIGHT_H));
                 let _ = win.set_position(PhysicalPosition::new(x, y));
             }
-            schedule_clear_applying(&*dock);
-        } else {
+        } else if !layout.collapsed {
             let _ = win.set_min_size(Some(LogicalSize::new(LIGHT_W, LIGHT_H)));
             let _ = win.set_size(LogicalSize::new(LIGHT_W, LIGHT_H));
-            let _ = win.set_position(PhysicalPosition::new(layout.x, layout.y));
+            let _ = win.set_position(pos);
+        } else {
+            // 折叠但拿不到显示器时不要写成展开尺寸，只落到已存坐标
+            let _ = win.set_position(pos);
         }
+        schedule_clear_applying(&*dock);
+        let _ = app.emit(
+            "dock-changed",
+            DockChanged {
+                collapsed: layout.collapsed,
+                edge: if layout.collapsed {
+                    Some(layout.edge)
+                } else {
+                    None
+                },
+            },
+        );
     } else {
         let _ = win.set_min_size(Some(LogicalSize::new(LIGHT_W, LIGHT_H)));
         let _ = win.set_size(LogicalSize::new(LIGHT_W, LIGHT_H));
