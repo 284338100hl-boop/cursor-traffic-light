@@ -20,6 +20,10 @@ const SHOW_HOVER_TOOLTIP_KEY: &str = "show_hover_tooltip";
 const AUTO_LAUNCH_WITH_CURSOR_KEY: &str = "auto_launch_with_cursor";
 const TOAST_TEXT_KEY: &str = "toast_text";
 const EXE_PATH_KEY: &str = "exe_path";
+const WINDOW_X_KEY: &str = "window_x";
+const WINDOW_Y_KEY: &str = "window_y";
+const COLLAPSED_KEY: &str = "collapsed";
+const DOCK_EDGE_KEY: &str = "dock_edge";
 const DEFAULT_TOAST_TEXT: &str = "状态变化";
 const DEFAULT_IDLE_MS: u64 = 30_000;
 const NOTIFY_SETTLE: Duration = Duration::from_millis(1200);
@@ -199,6 +203,202 @@ fn save_settings(app: &AppHandle, settings: &AppSettings) {
         let _ = store.set(TOAST_TEXT_KEY, settings.toast_text.clone());
         let _ = store.save();
     }
+}
+
+#[derive(Clone, Copy)]
+struct WindowLayout {
+    x: i32,
+    y: i32,
+    collapsed: bool,
+    edge: DockEdge,
+}
+
+fn edge_to_store(edge: DockEdge) -> &'static str {
+    match edge {
+        DockEdge::Left => "left",
+        DockEdge::Right => "right",
+        DockEdge::Top => "top",
+        DockEdge::Bottom => "bottom",
+    }
+}
+
+fn edge_from_store(value: &str) -> Option<DockEdge> {
+    match value {
+        "left" => Some(DockEdge::Left),
+        "right" => Some(DockEdge::Right),
+        "top" => Some(DockEdge::Top),
+        "bottom" => Some(DockEdge::Bottom),
+        _ => None,
+    }
+}
+
+fn load_window_layout(app: &AppHandle) -> Option<WindowLayout> {
+    let store = app.store(STORE_FILE).ok()?;
+    let x = store.get(WINDOW_X_KEY)?.as_i64()? as i32;
+    let y = store.get(WINDOW_Y_KEY)?.as_i64()? as i32;
+    let want_collapsed = store
+        .get(COLLAPSED_KEY)
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let edge = store
+        .get(DOCK_EDGE_KEY)
+        .and_then(|v| v.as_str().and_then(edge_from_store));
+    // 折叠必须带边；缺边时按展开位置恢复，避免臆造贴边方向
+    let (collapsed, edge) = match (want_collapsed, edge) {
+        (true, Some(edge)) => (true, edge),
+        (_, Some(edge)) => (false, edge),
+        (_, None) => (false, DockEdge::Left),
+    };
+    Some(WindowLayout {
+        x,
+        y,
+        collapsed,
+        edge,
+    })
+}
+
+fn save_window_layout(app: &AppHandle, win: &tauri::WebviewWindow, dock: &DockInner) {
+    let Ok(pos) = win.outer_position() else {
+        return;
+    };
+    if let Ok(store) = app.store(STORE_FILE) {
+        let _ = store.set(WINDOW_X_KEY, pos.x as i64);
+        let _ = store.set(WINDOW_Y_KEY, pos.y as i64);
+        let _ = store.set(COLLAPSED_KEY, dock.collapsed);
+        let _ = store.set(DOCK_EDGE_KEY, edge_to_store(dock.edge));
+        let _ = store.save();
+    }
+}
+
+fn persist_current_layout(app: &AppHandle) {
+    let Some(win) = app.get_webview_window("main") else {
+        return;
+    };
+    let dock = app.state::<AppDock>();
+    let g = dock.0.lock().unwrap();
+    save_window_layout(app, &win, &g);
+}
+
+fn monitor_from_list(
+    monitors: impl IntoIterator<Item = tauri::Monitor>,
+    x: i32,
+    y: i32,
+) -> Option<(PhysicalPosition<i32>, PhysicalSize<u32>, f64)> {
+    let mut fallback: Option<(PhysicalPosition<i32>, PhysicalSize<u32>, f64)> = None;
+    for monitor in monitors {
+        let origin = *monitor.position();
+        let size = *monitor.size();
+        let scale = monitor.scale_factor();
+        if fallback.is_none() {
+            fallback = Some((origin, size, scale));
+        }
+        let right = origin.x + size.width as i32;
+        let bottom = origin.y + size.height as i32;
+        if x >= origin.x && y >= origin.y && x < right && y < bottom {
+            return Some((origin, size, scale));
+        }
+    }
+    fallback
+}
+
+fn monitor_for_point(
+    app: &AppHandle,
+    win: &tauri::WebviewWindow,
+    x: i32,
+    y: i32,
+) -> Option<(PhysicalPosition<i32>, PhysicalSize<u32>, f64)> {
+    // 隐藏窗口上 current_monitor 常为空；优先用显示器列表，避免折叠恢复走错分支
+    if let Ok(monitors) = win.available_monitors() {
+        if let Some(bounds) = monitor_from_list(monitors, x, y) {
+            return Some(bounds);
+        }
+    }
+    if let Ok(monitors) = app.available_monitors() {
+        if let Some(bounds) = monitor_from_list(monitors, x, y) {
+            return Some(bounds);
+        }
+    }
+    if let Some(monitor) = win.primary_monitor().ok().flatten() {
+        return Some((
+            *monitor.position(),
+            *monitor.size(),
+            monitor.scale_factor(),
+        ));
+    }
+    app.primary_monitor().ok().flatten().map(|monitor| {
+        (
+            *monitor.position(),
+            *monitor.size(),
+            monitor.scale_factor(),
+        )
+    })
+}
+
+fn restore_window_layout(app: &AppHandle) {
+    let Some(win) = app.get_webview_window("main") else {
+        return;
+    };
+    let _ = win.set_resizable(false);
+    let _ = win.set_skip_taskbar(true);
+
+    if let Some(layout) = load_window_layout(app) {
+        let dock = app.state::<AppDock>();
+        {
+            let mut g = dock.0.lock().unwrap();
+            g.collapsed = layout.collapsed;
+            g.edge = layout.edge;
+            g.applying = true;
+        }
+
+        let bounds = monitor_for_point(app, &win, layout.x, layout.y)
+            .or_else(|| monitor_bounds(&win));
+        let pos = PhysicalPosition::new(layout.x, layout.y);
+        if let Some((origin, msize, scale)) = bounds {
+            if layout.collapsed {
+                let (light_w, light_h) = light_physical(scale);
+                apply_peek(
+                    &win,
+                    layout.edge,
+                    pos,
+                    PhysicalSize::new(light_w, light_h),
+                    origin,
+                    msize,
+                    scale,
+                );
+            } else {
+                let (rest_w, rest_h) = light_physical(scale);
+                let x = clamp_axis(pos.x, rest_w, origin.x, msize.width);
+                let y = clamp_axis(pos.y, rest_h, origin.y, msize.height);
+                let _ = win.set_min_size(Some(LogicalSize::new(LIGHT_W, LIGHT_H)));
+                let _ = win.set_size(LogicalSize::new(LIGHT_W, LIGHT_H));
+                let _ = win.set_position(PhysicalPosition::new(x, y));
+            }
+        } else if !layout.collapsed {
+            let _ = win.set_min_size(Some(LogicalSize::new(LIGHT_W, LIGHT_H)));
+            let _ = win.set_size(LogicalSize::new(LIGHT_W, LIGHT_H));
+            let _ = win.set_position(pos);
+        } else {
+            // 折叠但拿不到显示器时不要写成展开尺寸，只落到已存坐标
+            let _ = win.set_position(pos);
+        }
+        schedule_clear_applying(&*dock);
+        let _ = app.emit(
+            "dock-changed",
+            DockChanged {
+                collapsed: layout.collapsed,
+                edge: if layout.collapsed {
+                    Some(layout.edge)
+                } else {
+                    None
+                },
+            },
+        );
+    } else {
+        let _ = win.set_min_size(Some(LogicalSize::new(LIGHT_W, LIGHT_H)));
+        let _ = win.set_size(LogicalSize::new(LIGHT_W, LIGHT_H));
+    }
+
+    let _ = win.show();
 }
 
 #[derive(Clone, Copy)]
@@ -771,6 +971,15 @@ fn show_light_toast(
 }
 
 #[tauri::command]
+fn get_dock_state(dock: tauri::State<AppDock>) -> DockChanged {
+    let g = dock.0.lock().unwrap();
+    DockChanged {
+        collapsed: g.collapsed,
+        edge: if g.collapsed { Some(g.edge) } else { None },
+    }
+}
+
+#[tauri::command]
 fn expand_dock(app: AppHandle, dock: tauri::State<AppDock>) {
     let Some(win) = app.get_webview_window("main") else {
         return;
@@ -841,9 +1050,12 @@ fn dock_drag_end(app: AppHandle, dock: tauri::State<AppDock>) {
                 },
             );
             schedule_clear_applying(&*dock);
+            persist_current_layout(&app);
         }
         None => {
             if !g.collapsed {
+                drop(g);
+                persist_current_layout(&app);
                 return;
             }
             g.collapsed = false;
@@ -859,6 +1071,7 @@ fn dock_drag_end(app: AppHandle, dock: tauri::State<AppDock>) {
                 },
             );
             schedule_clear_applying(&*dock);
+            persist_current_layout(&app);
         }
     }
 }
@@ -906,15 +1119,12 @@ pub fn run() {
                 }
             }
 
-            // 应用启动时加载并应用 always_on_top 设置
+            // 应用启动时加载并应用 always_on_top，再恢复上次窗口布局后显示
             let settings = load_settings(app.handle());
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.set_always_on_top(settings.always_on_top);
-                let _ = window.set_resizable(false);
-                let _ = window.set_size(LogicalSize::new(LIGHT_W, LIGHT_H));
-                // 主窗口不占任务栏；退出请用右键菜单「退出」
-                let _ = window.set_skip_taskbar(true);
             }
+            restore_window_layout(app.handle());
 
             #[cfg(windows)]
             win_persist::install_show_desktop_guard(app.handle().clone(), settings.always_on_top);
@@ -952,14 +1162,16 @@ pub fn run() {
             exit_app,
             hide_light_toast,
             show_light_toast,
+            get_dock_state,
             expand_dock,
             dock_drag_end
         ])
         .build(tauri::generate_context!())
         .expect("error while running tauri application");
 
-    app.run(|_app_handle, event| {
+    app.run(|app_handle, event| {
         if let RunEvent::Exit = event {
+            persist_current_layout(app_handle);
             remove_pid_lock();
         }
     });

@@ -87,6 +87,7 @@ function App() {
   const [showHoverTooltip, setShowHoverTooltip] = useState(true);
   const [tooltipVisible, setTooltipVisible] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
+  const [dockKnown, setDockKnown] = useState(false);
   const expanding = useRef(false);
   const dragStart = useRef<{ x: number; y: number } | null>(null);
   const userDragging = useRef(false);
@@ -158,6 +159,21 @@ function App() {
     let unDock: (() => void) | undefined;
     let moveTimer: number | undefined;
     void (async () => {
+      // 先订阅，避免错过 restore 发出的 dock-changed
+      unDock = await listen<{ collapsed: boolean }>("dock-changed", (event) => {
+        if (cancelled) return;
+        setCollapsed(event.payload.collapsed);
+        setDockKnown(true);
+      });
+      try {
+        const dock = await invoke<{ collapsed: boolean }>("get_dock_state");
+        if (!cancelled) {
+          setCollapsed(dock.collapsed);
+          setDockKnown(true);
+        }
+      } catch {
+        // 折叠态未知时不要 dockKnown=true，否则 applyBaseSize 会把 peek 撑成 140×36
+      }
       const win = getCurrentWindow();
       const moved = await win.onMoved(() => {
         if (!userDragging.current) return;
@@ -166,9 +182,6 @@ function App() {
           userDragging.current = false;
           void invoke("dock_drag_end");
         }, 280);
-      });
-      unDock = await listen<{ collapsed: boolean }>("dock-changed", (event) => {
-        setCollapsed(event.payload.collapsed);
       });
       if (cancelled) {
         moved();
@@ -187,12 +200,12 @@ function App() {
   }, []);
 
   const applyBaseSize = useCallback(() => {
-    if (collapsed) return;
+    if (!dockKnown || collapsed) return;
     expanding.current = false;
     void getCurrentWindow()
       .setSize(new LogicalSize(MAIN_W, MAIN_H))
       .catch(() => {});
-  }, [collapsed]);
+  }, [dockKnown, collapsed]);
 
   const handleMouseDown = useCallback((e: React.MouseEvent) => {
     if (e.button === 2) {
@@ -263,11 +276,6 @@ function App() {
     setTooltipVisible(false);
     applyBaseSize();
   }, [showHoverTooltip, applyBaseSize]);
-
-  useEffect(() => {
-    if (tooltipVisible) return;
-    applyBaseSize();
-  }, [tooltipVisible, applyBaseSize]);
 
   useEffect(() => {
     if (prevDisplay.current === null) {

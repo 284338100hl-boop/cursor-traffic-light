@@ -26,6 +26,7 @@
         "shadow": false,
         "skipTaskbar": true,
         "center": false,
+        "visible": false,
         "x": 48,
         "y": 120
       },
